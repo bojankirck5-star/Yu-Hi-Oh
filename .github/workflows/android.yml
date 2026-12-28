@@ -134,23 +134,31 @@ jobs:
           open(p, "w", encoding="utf-8").write(s.replace(mark, code + mark))
           PY
           python3 fix.py
-      - name: Revisar el motor para ARM64
+      - name: Enlazar el motor para ARM64
         run: |
-          BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          FLAGS="--target=aarch64-linux-android30 -fsyntax-only -ferror-limit=5 -DPSX_SDL3=1 -DPSX_NATIVE_BUILD=1 -DPSX_ENABLE_BLOCK_CYCLES=1 -DDEFAULT_DEBUG_PORT=4370 -DPSX_MAX_PLAYERS=2 -Ichd/include -Ipsx/runtime/include -Ipsx/runtime/src -Ipsx/runtime/third_party -Isdl/include -Ipsx/recompiler/src -Ipsx/recompiler/include -Ipsx/recompiler/lib/fmt/include -Ipsx/recompiler/lib/toml11"
+          NDK="$ANDROID_NDK_LATEST_HOME"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ANDROID="-DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DCMAKE_BUILD_TYPE=Release"
+          : > errores.txt
+          paso() { if ! "$@" > log.txt 2>&1; then echo "FALLO: $*" >> errores.txt; tail -60 log.txt >> errores.txt; return 1; fi; }
+          paso cmake -S sdl -B bsdl $ANDROID -DSDL_SHARED=ON -DSDL_STATIC=OFF && paso cmake --build bsdl -j4 || exit 0
+          paso cmake -S chd -B bchd $ANDROID -DBUILD_SHARED_LIBS=OFF -DINSTALL_STATIC_LIBS=OFF -DWITH_SYSTEM_ZLIB=OFF -DWITH_SYSTEM_ZSTD=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON && paso cmake --build bchd -j4 || exit 0
+          FLAGS="--target=aarch64-linux-android30 -c -fPIC -O2 -ferror-limit=5 -DPSX_SDL3=1 -DPSX_NATIVE_BUILD=1 -DPSX_ENABLE_BLOCK_CYCLES=1 -DDEFAULT_DEBUG_PORT=4370 -DPSX_MAX_PLAYERS=2 -Ichd/include -Ipsx/runtime/include -Ipsx/runtime/src -Ipsx/runtime/third_party -Isdl/include -Ipsx/recompiler/src -Ipsx/recompiler/include -Ipsx/recompiler/lib/fmt/include -Ipsx/recompiler/lib/toml11"
           for d in psx/lib/*/include; do [ -d "$d" ] && FLAGS="$FLAGS -I$d"; done
-          ok=0; total=0; : > errores.txt
-          for f in psx/runtime/src/*.c psx/runtime/src/*.cpp; do
-            case "$f" in */beetle_*) continue;; */*.cpp) CC="$BIN/clang++ -std=c++17";; *) CC="$BIN/clang -std=gnu11";; esac
+          SRCS=$(sed -n '/^set(PSXRECOMP_RUNTIME_SOURCES/,/^)/p' psx/runtime/runtime.cmake | grep -o 'PSXRECOMP_ROOT}/[^ )]*' | sed 's|PSXRECOMP_ROOT}|psx|')
+          mkdir -p obj; ok=0; total=0
+          for f in $SRCS psx/runtime/src/stub_interpreter.c; do
+            case "$f" in *.cpp) CC="$BIN/clang++ -std=c++17";; *) CC="$BIN/clang -std=gnu11";; esac
             total=$((total+1))
-            if $CC $FLAGS "$f" > log.txt 2>&1; then ok=$((ok+1)); else echo "===== $f =====" >> errores.txt; cat log.txt >> errores.txt; fi
+            if $CC $FLAGS "$f" -o "obj/$(basename "$f").o" > log.txt 2>&1; then ok=$((ok+1)); else echo "===== $f =====" >> errores.txt; cat log.txt >> errores.txt; fi
           done
-          if "$BIN/clang" --target=aarch64-linux-android30 -std=gnu11 -Ipsx/runtime/include -c psx/runtime/src/psx_fiber.c -o fiber.o > log.txt 2>&1; then
-            echo "fibers ARM64: ensamblan" >> errores.txt
+          echo "$ok de $total archivos compilan" >> errores.txt
+          if "$BIN/clang++" --target=aarch64-linux-android30 -shared -o libpsx.so obj/*.o -Wl,--start-group $(find bchd -name '*.a') -Wl,--end-group -Lbsdl -lSDL3 -lGLESv3 -llog -landroid -ldl -lm -lz -static-libstdc++ -Wl,--no-undefined -Wl,--error-limit=0 > log.txt 2>&1; then
+            echo "ENLAZADO: OK" >> errores.txt
           else
-            echo "fibers ARM64: FALLAN" >> errores.txt; cat log.txt >> errores.txt
+            echo "ENLAZADO: FALLA" >> errores.txt; grep -E 'undefined symbol|duplicate symbol|unable to|error:' log.txt | sort -u >> errores.txt
           fi
-          echo "$ok de $total archivos pasan" | tee -a errores.txt
+          cat errores.txt
       - uses: actions/upload-artifact@v4
         with:
           name: errores-ygo
