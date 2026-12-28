@@ -1,0 +1,33 @@
+name: Revision Android YGO
+on: workflow_dispatch
+
+jobs:
+  revisar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Unchiga/psxrecomp
+          ref: 10ff6f696e048256e9d422b5272056ff769e9c7c
+          path: psx
+      - uses: actions/checkout@v4
+        with:
+          repository: libsdl-org/SDL
+          ref: release-3.4.10
+          path: sdl
+      - name: Revisar el motor para ARM64
+        run: |
+          BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          FLAGS="--target=aarch64-linux-android30 -fsyntax-only -ferror-limit=5 -DPSX_SDL3=1 -DPSX_NATIVE_BUILD=1 -DPSX_ENABLE_BLOCK_CYCLES=1 -Ipsx/runtime/include -Ipsx/runtime/src -Ipsx/runtime/third_party -Isdl/include -Ipsx/recompiler/src -Ipsx/recompiler/include -Ipsx/recompiler/lib/fmt/include -Ipsx/recompiler/lib/toml11"
+          for d in psx/lib/*/include; do [ -d "$d" ] && FLAGS="$FLAGS -I$d"; done
+          ok=0; total=0; : > errores.txt
+          for f in psx/runtime/src/*.c psx/runtime/src/*.cpp; do
+            case "$f" in */beetle_*) continue;; */*.cpp) CC="$BIN/clang++ -std=c++17";; *) CC="$BIN/clang -std=gnu11";; esac
+            total=$((total+1))
+            if $CC $FLAGS "$f" > log.txt 2>&1; then ok=$((ok+1)); else echo "===== $f =====" >> errores.txt; cat log.txt >> errores.txt; fi
+          done
+          echo "$ok de $total archivos pasan" | tee -a errores.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: errores-ygo
+          path: errores.txt
