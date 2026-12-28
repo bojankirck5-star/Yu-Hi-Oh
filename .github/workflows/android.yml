@@ -134,6 +134,38 @@ jobs:
           open(p, "w", encoding="utf-8").write(s.replace(mark, code + mark))
           PY
           python3 fix.py
+      - name: Generar OpenBIOS (libre) y cambio de OpenGL
+        run: |
+          sudo apt-get update > /dev/null && sudo apt-get install -y ninja-build > /dev/null
+          cmake -S psx/recompiler -B psx/recompiler/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          bash psx/tools/regen_bios.sh --config bios/OpenBIOS.toml
+          cat > psx/generated/psx_bios_registry.c <<'C'
+          #include "psx_bios_backend.h"
+          extern const PsxBiosBackend OpenBIOS_psx_bios_backend;
+          const PsxBiosBackend *const psx_bios_registry[] = { &OpenBIOS_psx_bios_backend };
+          const uint32_t psx_bios_registry_count = 1u;
+          C
+          cat > gl.py <<'PY'
+          p = "psx/runtime/src/gpu_gl_renderer.c"
+          s = open(p, encoding="utf-8").read()
+          old = "glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);"
+          assert s.count(old) == 1
+          new = """
+          #ifdef __ANDROID__
+          GLuint fbo = 0;
+          p_glGenFramebuffers(1, &fbo);
+          p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, fbo);
+          p_glFramebufferTexture2D(PSXGL_READ_FRAMEBUFFER, PSXGL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_interp_tex[idx], 0);
+          glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+          p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
+          p_glDeleteFramebuffers(1, &fbo);
+          #else
+          """ + old + """
+          #endif
+          """
+          open(p, "w", encoding="utf-8").write(s.replace(old, new))
+          PY
+          python3 gl.py
       - name: Enlazar el motor para ARM64
         run: |
           NDK="$ANDROID_NDK_LATEST_HOME"
@@ -147,8 +179,8 @@ jobs:
           for d in psx/lib/*/include; do [ -d "$d" ] && FLAGS="$FLAGS -I$d"; done
           SRCS=$(sed -n '/^set(PSXRECOMP_RUNTIME_SOURCES/,/^)/p' psx/runtime/runtime.cmake | grep -o 'PSXRECOMP_ROOT}/[^ )]*' | sed 's|PSXRECOMP_ROOT}|psx|')
           mkdir -p obj; ok=0; total=0
-          for f in $SRCS psx/runtime/src/stub_interpreter.c; do
-            case "$f" in *.cpp) CC="$BIN/clang++ -std=c++17";; *) CC="$BIN/clang -std=gnu11";; esac
+          for f in $SRCS psx/runtime/src/stub_interpreter.c psx/recompiler/lib/fmt/src/format.cc psx/generated/OpenBIOS_full.c psx/generated/OpenBIOS_dispatch.c psx/generated/psx_bios_registry.c; do
+            case "$f" in *.cpp|*.cc) CC="$BIN/clang++ -std=c++17";; *) CC="$BIN/clang -std=gnu11";; esac
             total=$((total+1))
             if $CC $FLAGS "$f" -o "obj/$(basename "$f").o" > log.txt 2>&1; then ok=$((ok+1)); else echo "===== $f =====" >> errores.txt; cat log.txt >> errores.txt; fi
           done
