@@ -138,6 +138,7 @@ jobs:
         run: |
           sudo apt-get update > /dev/null && sudo apt-get install -y ninja-build > /dev/null
           cmake -S psx/recompiler -B psx/recompiler/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          chmod +x psx/tools/*.sh
           bash psx/tools/regen_bios.sh --config bios/OpenBIOS.toml
           cat > psx/generated/psx_bios_registry.c <<'C'
           #include "psx_bios_backend.h"
