@@ -196,3 +196,177 @@ jobs:
         with:
           name: errores-ygo
           path: errores.txt
+      - name: Crear APK de prueba
+        run: |
+          BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          JAR=$(ls -d $ANDROID_HOME/platforms/android-[0-9]* | sort -V | tail -1)/android.jar
+          mkdir -p apk/lib/arm64-v8a classes
+          cat > prueba.c <<'C'
+          #include <SDL3/SDL.h>
+          #include <SDL3/SDL_main.h>
+          #include <dlfcn.h>
+          #include <stdio.h>
+          #include "psx_fiber.h"
+
+          static psx_fiber_t principal;
+          static int pasos;
+          static void (*cambiar)(psx_fiber_t);
+
+          static void trabajo(void *arg)
+          {
+              double d = 1.5;
+              for (;;) { pasos++; d += 1.0; if (d != 1.5 + pasos) pasos = -100000; cambiar(principal); }
+          }
+
+          static char elegido[2048];
+          static char estado[64] = "Ningun archivo elegido";
+          static SDL_AtomicInt listo;
+
+          static void al_elegir(void *u, const char *const *lista, int filtro)
+          {
+              if (lista && lista[0]) { SDL_strlcpy(elegido, lista[0], sizeof elegido); SDL_SetAtomicInt(&listo, 1); }
+          }
+
+          /* Busca el numero de serie USA en los primeros 4 MB del disco */
+          static void revisar_disco(void)
+          {
+              static char buf[4 * 1024 * 1024];
+              SDL_IOStream *io = SDL_IOFromFile(elegido, "rb");
+              if (!io) { SDL_strlcpy(estado, "No se pudo abrir", sizeof estado); return; }
+              size_t n = 0, r;
+              while (n < sizeof buf && (r = SDL_ReadIO(io, buf + n, sizeof buf - n)) > 0) n += r;
+              SDL_CloseIO(io);
+              int ok = 0;
+              for (size_t i = 0; i + 11 <= n && !ok; i++) ok = !SDL_memcmp(buf + i, "SLUS_014.11", 11);
+              SDL_strlcpy(estado, ok ? "Disco USA detectado" : "No es SLUS-01411 (.bin)", sizeof estado);
+          }
+
+          int main(int argc, char *argv[])
+          {
+              char msg[1024];
+              SDL_Init(SDL_INIT_VIDEO);
+              void *h = dlopen("libpsx.so", RTLD_NOW);
+              if (!h) {
+                  snprintf(msg, sizeof msg, "No cargo el motor:\n%s", dlerror());
+              } else {
+                  psx_fiber_t (*convertir)(void) = (psx_fiber_t (*)(void))dlsym(h, "psx_fiber_convert_thread");
+                  psx_fiber_t (*crear)(size_t, psx_fiber_entry, void *) =
+                      (psx_fiber_t (*)(size_t, psx_fiber_entry, void *))dlsym(h, "psx_fiber_create");
+                  cambiar = (void (*)(psx_fiber_t))dlsym(h, "psx_fiber_switch");
+                  if (!convertir || !crear || !cambiar) {
+                      snprintf(msg, sizeof msg, "Motor cargado, pero faltan funciones de fibers");
+                  } else {
+                      principal = convertir();
+                      psx_fiber_t f = crear(256 * 1024, trabajo, NULL);
+                      for (int i = 0; f && i < 1000; i++) cambiar(f);
+                      snprintf(msg, sizeof msg, "Motor cargado: OK\nFibers: %s (%d de 1000)",
+                               pasos == 1000 ? "OK" : "FALLAN", pasos);
+                  }
+              }
+              SDL_Window *win = NULL;
+              SDL_Renderer *ren = NULL;
+              if (!SDL_CreateWindowAndRenderer("YGO", 1280, 720, SDL_WINDOW_FULLSCREEN, &win, &ren)) return 1;
+              SDL_SetRenderLogicalPresentation(ren, 320, 180, SDL_LOGICAL_PRESENTATION_LETTERBOX);
+              const char *botones[5] = { "CARGAR JUEGO", "AJUSTES", "PROBAR MOTOR", "ACERCA DE", "SALIR" };
+              const char *nombres[3] = { "Sonido", "Botones tactiles", "Filtro suave" };
+              Uint8 op[3] = { 1, 1, 0 };
+              char ruta[1024], info[256], linea[64];
+              char *pref = SDL_GetPrefPath("prueba", "ygo");
+              snprintf(ruta, sizeof ruta, "%sajustes.bin", pref ? pref : "");
+              SDL_free(pref);
+              SDL_IOStream *io = SDL_IOFromFile(ruta, "rb");
+              if (io) { SDL_ReadIO(io, op, sizeof op); SDL_CloseIO(io); }
+              snprintf(info, sizeof info, "RAM: %d MB   Nucleos: %d", SDL_GetSystemRAM(), SDL_GetNumLogicalCPUCores());
+              int pantalla = 0, salir = 0; /* 0 menu, 1 disco, 2 ajustes, 3 motor, 4 acerca de */
+              while (!salir) {
+                  SDL_Event e;
+                  while (SDL_PollEvent(&e)) {
+                      if (e.type == SDL_EVENT_QUIT) salir = 1;
+                      if (e.type != SDL_EVENT_MOUSE_BUTTON_UP) continue;
+                      SDL_ConvertEventToRenderCoordinates(ren, &e);
+                      float x = e.button.x, y = e.button.y;
+                      if (pantalla == 0) {
+                          for (int i = 0; i < 5; i++) {
+                              if (x < 80 || x > 240 || y < 32 + i * 28 || y > 54 + i * 28) continue;
+                              if (i == 4) { salir = 1; continue; }
+                              pantalla = i + 1;
+                              if (i == 0) SDL_ShowOpenFileDialog(al_elegir, NULL, win, NULL, 0, NULL, false);
+                          }
+                      } else if (pantalla == 2 && y < 145) {
+                          for (int i = 0; i < 3; i++)
+                              if (y >= 45 + i * 30 && y < 70 + i * 30) op[i] = !op[i];
+                          io = SDL_IOFromFile(ruta, "wb");
+                          if (io) { SDL_WriteIO(io, op, sizeof op); SDL_CloseIO(io); }
+                      } else pantalla = 0;
+                  }
+                  if (SDL_GetAtomicInt(&listo)) { SDL_SetAtomicInt(&listo, 0); revisar_disco(); }
+                  SDL_SetRenderDrawColor(ren, 25, 15, 45, 255);
+                  SDL_RenderClear(ren);
+                  SDL_SetRenderDrawColor(ren, 255, 210, 80, 255);
+                  SDL_RenderDebugText(ren, 92, 14, "YGO ANDROID (PRUEBA)");
+                  if (pantalla == 0) {
+                      for (int i = 0; i < 5; i++) {
+                          SDL_FRect r = { 80, 32.0f + i * 28, 160, 22 };
+                          SDL_RenderRect(ren, &r);
+                          SDL_RenderDebugText(ren, 160 - 4.0f * SDL_strlen(botones[i]), 39.0f + i * 28, botones[i]);
+                      }
+                  } else {
+                      if (pantalla == 1) {
+                          SDL_RenderDebugText(ren, 10, 60, estado);
+                          SDL_RenderDebugText(ren, 10, 84, "Aun no se puede jugar");
+                      } else if (pantalla == 2) {
+                          for (int i = 0; i < 3; i++) {
+                              snprintf(linea, sizeof linea, "%s: %s", nombres[i], op[i] ? "SI" : "NO");
+                              SDL_RenderDebugText(ren, 60, 55.0f + i * 30, linea);
+                          }
+                          SDL_RenderDebugText(ren, 30, 140, "Aplicaran cuando haya juego");
+                      } else if (pantalla == 3) {
+                          char *copia = SDL_strdup(msg), *resto = NULL;
+                          int fila = 0;
+                          for (char *l = SDL_strtok_r(copia, "\n", &resto); l; l = SDL_strtok_r(NULL, "\n", &resto))
+                              SDL_RenderDebugText(ren, 10, 60.0f + 14 * fila++, l);
+                          SDL_free(copia);
+                      } else {
+                          SDL_RenderDebugText(ren, 10, 60, "Experimento no comercial");
+                          SDL_RenderDebugText(ren, 10, 76, info);
+                      }
+                      SDL_RenderDebugText(ren, 80, 160, "Toca aqui para volver");
+                  }
+                  SDL_RenderPresent(ren);
+                  SDL_Delay(16);
+              }
+              SDL_DestroyRenderer(ren);
+              SDL_DestroyWindow(win);
+              SDL_Quit();
+              return 0;
+          }
+          C
+          cat > AndroidManifest.xml <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.prueba.ygo">
+            <application android:label="Prueba YGO" android:extractNativeLibs="true" android:hasCode="true">
+              <activity android:name="org.libsdl.app.SDLActivity" android:exported="true"
+                  android:screenOrientation="landscape"
+                  android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          XML
+          "$BIN/clang" --target=aarch64-linux-android30 -shared -fPIC prueba.c -o apk/lib/arm64-v8a/libmain.so -Isdl/include -Ipsx/runtime/include -Lbsdl -lSDL3 -ldl
+          cp bsdl/libSDL3.so libpsx.so apk/lib/arm64-v8a/
+          "$BIN/llvm-strip" --strip-unneeded apk/lib/arm64-v8a/*.so
+          javac --release 11 -classpath "$JAR" -d classes $(find sdl/android-project/app/src/main/java -name '*.java')
+          "$BT/d8" --lib "$JAR" --min-api 30 --output apk $(find classes -name '*.class')
+          "$BT/aapt2" link -o base.apk --manifest AndroidManifest.xml -I "$JAR" --min-sdk-version 30 --target-sdk-version 34
+          (cd apk && zip -qr ../base.apk classes.dex lib)
+          "$BT/zipalign" -f -p 4 base.apk alineado.apk
+          keytool -genkeypair -keystore k.jks -storepass android -keypass android -alias k -keyalg RSA -validity 10000 -dname "CN=prueba"
+          "$BT/apksigner" sign --ks k.jks --ks-pass pass:android --out prueba-ygo.apk alineado.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-prueba
+          path: prueba-ygo.apk
