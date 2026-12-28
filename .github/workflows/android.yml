@@ -15,10 +15,129 @@ jobs:
           repository: libsdl-org/SDL
           ref: release-3.4.10
           path: sdl
+      - uses: actions/checkout@v4
+        with:
+          repository: rtissera/libchdr
+          ref: 6cde5348eb118da3baf94f75a69577a005a484fd
+          path: chd
+      - name: Cambio de fibers para Android
+        run: |
+          cat > fix.py <<'PY'
+          p = "psx/runtime/src/psx_fiber.c"
+          s = open(p, encoding="utf-8").read()
+          mark = "#else /* POSIX: ucontext */"
+          assert s.count(mark) == 1
+          code = r"""#elif defined(__ANDROID__) && defined(__aarch64__)
+
+          #include <stdlib.h>
+          #include <stdint.h>
+
+          typedef struct psx_fiber_impl {
+              uint64_t regs[21]; /* x19-x30, sp, d8-d15 */
+              void *stack;
+              psx_fiber_entry entry;
+              void *arg;
+          } psx_fiber_impl;
+
+          static psx_fiber_impl *s_current = NULL;
+
+          void psx_a64_switch(uint64_t *from, const uint64_t *to);
+          void psx_a64_start(void);
+
+          __asm__(
+              ".text\n"
+              ".balign 4\n"
+              ".global psx_a64_switch\n"
+              ".hidden psx_a64_switch\n"
+              "psx_a64_switch:\n"
+              "stp x19, x20, [x0, #0]\n"
+              "stp x21, x22, [x0, #16]\n"
+              "stp x23, x24, [x0, #32]\n"
+              "stp x25, x26, [x0, #48]\n"
+              "stp x27, x28, [x0, #64]\n"
+              "stp x29, x30, [x0, #80]\n"
+              "mov x9, sp\n"
+              "str x9, [x0, #96]\n"
+              "stp d8, d9, [x0, #104]\n"
+              "stp d10, d11, [x0, #120]\n"
+              "stp d12, d13, [x0, #136]\n"
+              "stp d14, d15, [x0, #152]\n"
+              "ldp x19, x20, [x1, #0]\n"
+              "ldp x21, x22, [x1, #16]\n"
+              "ldp x23, x24, [x1, #32]\n"
+              "ldp x25, x26, [x1, #48]\n"
+              "ldp x27, x28, [x1, #64]\n"
+              "ldp x29, x30, [x1, #80]\n"
+              "ldr x9, [x1, #96]\n"
+              "mov sp, x9\n"
+              "ldp d8, d9, [x1, #104]\n"
+              "ldp d10, d11, [x1, #120]\n"
+              "ldp d12, d13, [x1, #136]\n"
+              "ldp d14, d15, [x1, #152]\n"
+              "ret\n"
+              ".global psx_a64_start\n"
+              ".hidden psx_a64_start\n"
+              "psx_a64_start:\n"
+              "mov x0, x19\n"
+              "bl psx_a64_entry\n"
+              "brk #0\n"
+          );
+
+          __attribute__((used, visibility("hidden")))
+          void psx_a64_entry(psx_fiber_impl *f)
+          {
+              f->entry(f->arg);
+              abort();
+          }
+
+          psx_fiber_t psx_fiber_convert_thread(void)
+          {
+              if (!s_current) s_current = (psx_fiber_impl *)calloc(1, sizeof(*s_current));
+              return (psx_fiber_t)s_current;
+          }
+
+          psx_fiber_t psx_fiber_current(void) { return (psx_fiber_t)s_current; }
+
+          psx_fiber_t psx_fiber_create(size_t stack_size, psx_fiber_entry entry, void *arg)
+          {
+              if (stack_size < 65536) stack_size = 65536;
+              psx_fiber_impl *f = (psx_fiber_impl *)calloc(1, sizeof(*f));
+              if (!f) return NULL;
+              f->stack = malloc(stack_size);
+              if (!f->stack) { free(f); return NULL; }
+              f->entry = entry;
+              f->arg = arg;
+              f->regs[0] = (uint64_t)(uintptr_t)f;
+              f->regs[11] = (uint64_t)(uintptr_t)psx_a64_start;
+              f->regs[12] = (uint64_t)(((uintptr_t)f->stack + stack_size) & ~(uintptr_t)15);
+              return (psx_fiber_t)f;
+          }
+
+          void psx_fiber_switch(psx_fiber_t target)
+          {
+              psx_fiber_impl *to = (psx_fiber_impl *)target;
+              psx_fiber_impl *from = s_current;
+              if (!to || to == from) return;
+              s_current = to;
+              psx_a64_switch(from->regs, to->regs);
+          }
+
+          void psx_fiber_destroy(psx_fiber_t fiber)
+          {
+              psx_fiber_impl *f = (psx_fiber_impl *)fiber;
+              if (!f) return;
+              free(f->stack);
+              free(f);
+          }
+
+          """
+          open(p, "w", encoding="utf-8").write(s.replace(mark, code + mark))
+          PY
+          python3 fix.py
       - name: Revisar el motor para ARM64
         run: |
           BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          FLAGS="--target=aarch64-linux-android30 -fsyntax-only -ferror-limit=5 -DPSX_SDL3=1 -DPSX_NATIVE_BUILD=1 -DPSX_ENABLE_BLOCK_CYCLES=1 -Ipsx/runtime/include -Ipsx/runtime/src -Ipsx/runtime/third_party -Isdl/include -Ipsx/recompiler/src -Ipsx/recompiler/include -Ipsx/recompiler/lib/fmt/include -Ipsx/recompiler/lib/toml11"
+          FLAGS="--target=aarch64-linux-android30 -fsyntax-only -ferror-limit=5 -DPSX_SDL3=1 -DPSX_NATIVE_BUILD=1 -DPSX_ENABLE_BLOCK_CYCLES=1 -DDEFAULT_DEBUG_PORT=4370 -DPSX_MAX_PLAYERS=2 -Ichd/include -Ipsx/runtime/include -Ipsx/runtime/src -Ipsx/runtime/third_party -Isdl/include -Ipsx/recompiler/src -Ipsx/recompiler/include -Ipsx/recompiler/lib/fmt/include -Ipsx/recompiler/lib/toml11"
           for d in psx/lib/*/include; do [ -d "$d" ] && FLAGS="$FLAGS -I$d"; done
           ok=0; total=0; : > errores.txt
           for f in psx/runtime/src/*.c psx/runtime/src/*.cpp; do
@@ -26,6 +145,11 @@ jobs:
             total=$((total+1))
             if $CC $FLAGS "$f" > log.txt 2>&1; then ok=$((ok+1)); else echo "===== $f =====" >> errores.txt; cat log.txt >> errores.txt; fi
           done
+          if "$BIN/clang" --target=aarch64-linux-android30 -std=gnu11 -Ipsx/runtime/include -c psx/runtime/src/psx_fiber.c -o fiber.o > log.txt 2>&1; then
+            echo "fibers ARM64: ensamblan" >> errores.txt
+          else
+            echo "fibers ARM64: FALLAN" >> errores.txt; cat log.txt >> errores.txt
+          fi
           echo "$ok de $total archivos pasan" | tee -a errores.txt
       - uses: actions/upload-artifact@v4
         with:
